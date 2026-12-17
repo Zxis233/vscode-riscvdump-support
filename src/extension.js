@@ -4,7 +4,8 @@ const vscode = require("vscode");
 
 const LANGUAGE_ID = "riscv-dump-asm";
 const SECTION_RE = /^Disassembly of section\s+([^:]+):/;
-const LABEL_RE = /^\s*([0-9A-Fa-f]+)\s+<([^>]+)>:/;
+const LABEL_RE = /^\s*([0-9A-Fa-f]+)\s+<(.+)>:/;
+const cache = new WeakMap();
 const INSTRUCTION_RE = /^\s*([0-9A-Fa-f]+):\s+([0-9A-Fa-f]{4,16})\s+([A-Za-z.][\w.]*)(.*)$/;
 const DISASSEMBLED_LINE_RE = /^(\s*)([0-9A-Fa-f]+):\s*([0-9A-Fa-f]{4,16})(?:\s+(.*?))?\s*$/;
 
@@ -66,8 +67,10 @@ function activate(context) {
 
   context.subscriptions.push(
     vscode.languages.registerDocumentSymbolProvider(selector, new RiscvDumpSymbolProvider()),
-    vscode.languages.registerDefinitionProvider(selector, new RiscvDumpDefinitionProvider()),
-    vscode.languages.registerHoverProvider(selector, new RiscvDumpHoverProvider()),
+    vscode.languages.registerDefinitionProvider(selector, navigation),
+    vscode.languages.registerHoverProvider(selector, navigation),
+    vscode.languages.registerReferenceProvider(selector, navigation),
+    vscode.languages.registerDocumentHighlightProvider(selector, navigation),
     vscode.languages.registerDocumentFormattingEditProvider(selector, new RiscvDumpFormattingProvider()),
     vscode.languages.registerDocumentRangeFormattingEditProvider(selector, new RiscvDumpFormattingProvider()),
     vscode.languages.registerCompletionItemProvider(
@@ -85,8 +88,8 @@ class RiscvDumpSymbolProvider {
     const structure = parseDocumentStructure(document);
     const symbols = [];
 
-    for (const label of structure.looseLabels) {
-      const next = nextLineAfter(label.line, structure.events, document.lineCount - 1);
+    for (const [i, label] of structure.looseLabels.entries()) {
+      const next = (structure.events[i + 1] ?? document.lineCount) - 1;
       symbols.push(createLabelSymbol(document, label, next));
     }
 
@@ -116,48 +119,10 @@ class RiscvDumpSymbolProvider {
   }
 }
 
-class RiscvDumpDefinitionProvider {
-  provideDefinition(document, position) {
-    const reference = getSymbolReferenceAtPosition(document, position);
-    if (!reference) {
-      return undefined;
-    }
-
-    const labels = buildLabelIndex(document);
-    const target = labels.get(normalizeSymbolName(reference.name));
-    return target ? target.location : undefined;
-  }
-}
-
-class RiscvDumpHoverProvider {
-  provideHover(document, position) {
-    const reference = getSymbolReferenceAtPosition(document, position);
-    if (reference) {
-      const target = buildLabelIndex(document).get(normalizeSymbolName(reference.name));
-      if (target) {
-        const markdown = new vscode.MarkdownString(undefined, true);
-        markdown.appendMarkdown(`**${target.name}**\n\nAddress: \`0x${target.address}\``);
-        return new vscode.Hover(markdown, reference.range);
-      }
-    }
-
-    const instruction = parseInstructionLine(document.lineAt(position.line).text);
-    if (!instruction) {
-      return undefined;
-    }
-
-    const markdown = new vscode.MarkdownString(undefined, true);
-    markdown.appendMarkdown(`Address: \`0x${instruction.address}\`\n\n`);
-    markdown.appendMarkdown(`Machine code: \`0x${instruction.machineCode}\`\n\n`);
-    markdown.appendMarkdown(`Instruction: \`${instruction.mnemonic}${instruction.operands}\``);
-    return new vscode.Hover(markdown);
-  }
-}
-
 class RiscvDumpCompletionProvider {
   provideCompletionItems(document, position) {
     const linePrefix = document.lineAt(position.line).text.slice(0, position.character);
-    if (linePrefix.includes("#")) {
+    if (/[#;]/.test(linePrefix)) {
       return undefined;
     }
 
@@ -187,6 +152,11 @@ function completion(label, kind, detail) {
 }
 
 function parseDocumentStructure(document) {
+  const saved = cache.get(document);
+  if (saved && saved.version === document.version) return saved;
+  const labels = new Map();
+  const addresses = new Map();
+  const entries = new Map();
   const sections = [];
   const looseLabels = [];
   const events = [];
@@ -194,6 +164,11 @@ function parseDocumentStructure(document) {
 
   for (let line = 0; line < document.lineCount; line++) {
     const text = document.lineAt(line).text;
+    const address = /^\s*([\da-f]+):/i.exec(text);
+    if (address) {
+      addresses.set(hex(address[1]), line);
+      continue;
+    }
     const sectionMatch = text.match(SECTION_RE);
     if (sectionMatch) {
       currentSection = {
@@ -214,6 +189,8 @@ function parseDocumentStructure(document) {
         line
       };
 
+      labels.set(label.name, label);
+      entries.set(hex(label.address), label);
       if (currentSection) {
         currentSection.labels.push(label);
       } else {
@@ -223,33 +200,12 @@ function parseDocumentStructure(document) {
     }
   }
 
-  return { sections, looseLabels, events };
+  const index = { sections, looseLabels, events, labels, addresses, entries, version: document.version };
+  cache.set(document, index);
+  return index;
 }
 
-function buildLabelIndex(document) {
-  const labels = new Map();
 
-  for (let line = 0; line < document.lineCount; line++) {
-    const text = document.lineAt(line).text;
-    const match = text.match(LABEL_RE);
-    if (!match) {
-      continue;
-    }
-
-    const name = match[2];
-    if (labels.has(name)) {
-      continue;
-    }
-
-    labels.set(name, {
-      name,
-      address: match[1],
-      location: new vscode.Location(document.uri, makeSelectionRange(document, line, name))
-    });
-  }
-
-  return labels;
-}
 
 function createLabelSymbol(document, label, endLine) {
   return new vscode.DocumentSymbol(
@@ -283,40 +239,6 @@ function clampLine(document, line) {
   return Math.max(0, Math.min(line, document.lineCount - 1));
 }
 
-function nextLineAfter(line, events, fallback) {
-  const next = events.find((eventLine) => eventLine > line);
-  return next === undefined ? fallback : next - 1;
-}
-
-function getSymbolReferenceAtPosition(document, position) {
-  const text = document.lineAt(position.line).text;
-  const angleReference = /<([^>]+)>/g;
-  let match;
-
-  while ((match = angleReference.exec(text))) {
-    const start = match.index;
-    const end = start + match[0].length;
-    if (position.character >= start && position.character <= end) {
-      return {
-        name: match[1],
-        range: new vscode.Range(position.line, start, position.line, end)
-      };
-    }
-  }
-
-  const wordRange = document.getWordRangeAtPosition(position, /[A-Za-z_.$][\w.$]*/);
-  if (!wordRange) {
-    return undefined;
-  }
-
-  const name = document.getText(wordRange);
-  return { name, range: wordRange };
-}
-
-function normalizeSymbolName(name) {
-  return name.trim().replace(/[+-](?:0x[0-9A-Fa-f]+|\d+)$/, "");
-}
-
 function parseInstructionLine(text) {
   const match = text.match(INSTRUCTION_RE);
   if (!match) {
@@ -330,6 +252,246 @@ function parseInstructionLine(text) {
     operands: match[4] || ""
   };
 }
+
+const hex = value => value.toLowerCase().replace(/^0x/, "").replace(/^0+(?=.)/, "");
+const branch = /^(?:c\.)?(?:b(?:eq|ne|lt|ge|gt|le)[uz]?|j|jal|call|tail)$/;
+const abi = "zero ra sp gp tp t0 t1 t2 s0 s1 a0 a1 a2 a3 a4 a5 a6 a7 s2 s3 s4 s5 s6 s7 s8 s9 s10 s11 t3 t4 t5 t6".split(" ");
+const registers = new Map([["fp", 8]]);
+abi.forEach((name, i) => {
+  registers.set(name, i);
+  registers.set("x" + i, i);
+});
+
+function references(text, index) {
+  const refs = [];
+  if (LABEL_RE.test(text)) return refs;
+  // Match balanced angle brackets so demangled template arguments stay intact.
+  let depth = 0, start;
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "<" && depth++ === 0) start = i;
+    if (text[i] !== ">" || !depth || --depth) continue;
+    const name = text.slice(start + 1, i);
+    const offset = !index.labels.has(name) && /([+-])(0x[\da-f]+|\d+)$/i.exec(name);
+    const label = index.labels.get(offset ? name.slice(0, offset.index) : name);
+    const number = /\b((?:0x)?[\da-f]+)\s+$/i.exec(text.slice(0, start));
+    let key = number ? hex(number[1]) : label && hex(label.address);
+    if (!number && label && offset) {
+      const delta = BigInt(offset[2]) * (offset[1] === "-" ? -1n : 1n);
+      key = (BigInt("0x" + key) + delta).toString(16);
+    }
+    refs.push({ key, label, start: number ? number.index : start, end: i + 1 });
+  }
+  const ins = parseInstructionLine(text);
+  if (ins && branch.test(ins.mnemonic)) {
+    const code = splitComment(text).code.trimEnd();
+    const target = /(?:\s|,)((?:0x)?[\da-f]+|[a-z_.$][\w.$]*)$/i.exec(code);
+    if (target) {
+      const raw = target[1];
+      const numeric = /^(?:0x)?[\da-f]+$/i.test(raw);
+      const label = numeric ? undefined : index.labels.get(raw);
+      if (numeric || label) refs.push({
+        key: numeric ? hex(raw) : hex(label.address), label,
+        start: code.length - raw.length, end: code.length
+      });
+    }
+  }
+  return refs;
+}
+
+function resolve(document, pos, index) {
+  const text = document.lineAt(pos.line).text;
+  const header = LABEL_RE.exec(text);
+  const address = /^\s*([\da-f]+):/i.exec(text);
+  let ref;
+  if (header) ref = { key: hex(header[1]), label: index.labels.get(header[2]) };
+  else if (address && pos.character < address[0].length) ref = { key: hex(address[1]) };
+  else ref = references(text, index).find(r => pos.character >= r.start && pos.character < r.end);
+  if (!ref) return;
+  const { key, label } = ref;
+  const entry = label && hex(label.address) === key ? label : index.entries.get(key);
+  const line = entry?.line ?? index.addresses.get(key) ?? label?.line;
+  if (line === undefined) return;
+  const name = entry?.name ?? (line === label?.line ? label.name : undefined);
+  const source = document.lineAt(line).text;
+  const start = name ? source.indexOf("<") + 1 : source.search(/\S/);
+  const end = name ? start + name.length : source.indexOf(":");
+  return { key, name, location: new vscode.Location(document.uri, new vscode.Range(line, start, line, end)) };
+}
+
+const meanings = new Map();
+for (const [names, description] of [
+  ["add addi addw addiw", "Add the operands and write the sum to rd."],
+  ["sub subw", "Subtract rs2 from rs1 and write the difference to rd."],
+  ["li", "Load an immediate into rd."], ["mv", "Copy rs to rd."],
+  ["lui", "Load the upper immediate with 12 low zero bits."],
+  ["auipc", "Add the upper immediate shifted left 12 bits to the current PC."],
+  ["lb lh lw ld", "Load from base + offset into rd, sign-extending if needed."],
+  ["lbu lhu lwu", "Load from base + offset into rd with zero extension."],
+  ["sb sh sw sd", "Store the low byte, halfword, word or doubleword of rs2 at base + offset."],
+  ["j tail", "Jump without saving a return address."],
+  ["jal call", "Jump and save the return address in the link destination."],
+  ["jalr", "Jump to (base + offset) with bit 0 cleared and write the link destination."],
+  ["jr", "Jump indirectly through a register."], ["ret", "Return via ra."],
+  ["beq beqz", "Branch if equal (to zero for beqz)."],
+  ["bne bnez", "Branch if unequal (to zero for bnez)."],
+  ["blt bltu", "Branch if less than (unsigned for bltu)."],
+  ["bge bgeu", "Branch if greater than or equal (unsigned for bgeu)."],
+  ["and andi", "Bitwise AND."], ["or ori", "Bitwise OR."], ["xor xori", "Bitwise exclusive OR."],
+  ["sll slli", "Logical left shift."], ["srl srli", "Logical right shift."],
+  ["sra srai", "Arithmetic right shift, preserving the sign bit."],
+  ["csrr", "Read a CSR into rd."], ["csrw csrwi", "Write a register or immediate to a CSR."],
+  ["ecall", "Request a service from the execution environment."],
+  ["ebreak", "Raise a breakpoint exception."], ["nop", "No operation."]
+]) for (const name of names.split(" ")) meanings.set(name, description);
+
+for (const [names, description] of [
+  ["slt slti", "Set rd to 1 if the first operand is less than the second (signed), otherwise 0."],
+  ["sltu sltiu", "Compare unsigned values after immediate sign extension. Write 1 for less than, otherwise 0."],
+  ["addw addiw", "Add and sign-extend the low 32 bits to XLEN."],
+  ["subw", "Subtract and sign-extend the low 32 bits to XLEN."],
+  ["sllw slliw", "Shift the low word left and sign-extend the 32-bit result."],
+  ["srlw srliw", "Shift the low word right logically and sign-extend the 32-bit result."],
+  ["sraw sraiw", "Shift the signed low word right arithmetically and sign-extend the result."],
+  ["mul", "Write the low XLEN bits of the product."],
+  ["mulh", "Write the upper half of the signed product."],
+  ["mulhu", "Write the upper half of the unsigned product."],
+  ["mulhsu", "Write the upper half of signed rs1 times unsigned rs2."],
+  ["mulw", "Sign-extend the low 32 bits of the product."],
+  ["div", "Signed division rounded toward zero. Division by zero returns -1."],
+  ["divu", "Unsigned division. Division by zero returns all ones."],
+  ["rem", "Signed remainder with the dividend's sign. A zero divisor returns the dividend."],
+  ["remu", "Unsigned remainder. A zero divisor returns the dividend."],
+  ["csrrw csrrwi", "Replace the CSR with rs1 or a zero-extended immediate. Read the old value into rd unless rd is x0."],
+  ["csrrs csrrsi csrs csrsi", "Read the CSR and set masked bits. An x0 source or zero immediate suppresses the write."],
+  ["csrrc csrrci csrc csrci", "Read the CSR and clear masked bits. An x0 source or zero immediate suppresses the write."],
+  ["fence", "Order selected predecessor memory and I/O accesses before selected successor accesses."],
+  ["fence.i", "Synchronize subsequent instruction fetches on this hart with prior visible stores."],
+  ["fence.tso", "Order reads before reads and writes, and writes before writes. A later ordinary load may precede an earlier ordinary store in global order."],
+  ["pause", "Hint that this hart is in a spin-wait loop."],
+  ["lpad", "Mark a valid indirect branch landing pad. When a landing pad is expected, check the optional label against x7."],
+  ["sspush", "When enabled, decrement ssp by XLEN/8 and push the link register onto the shadow stack."],
+  ["sspopchk", "When enabled, pop and compare the shadow return address with the link register. A mismatch raises a software-check exception."],
+  ["ssrdp", "Read the shadow stack pointer into rd when shadow stacks are enabled."],
+  ["ssamoswap.w", "Atomically exchange a shadow-stack word with rs2 and return the sign-extended old word in rd."],
+  ["ssamoswap.d", "Atomically exchange a shadow-stack doubleword with rs2 and return the old value in rd."],
+  ["mret", "Return from a machine trap via mepc and restore the saved privilege and interrupt state."],
+  ["sret", "Return from a supervisor trap via sepc and restore the saved privilege and interrupt state."],
+  ["wfi", "Allow the hart to wait for an interrupt. Implementations may resume early."],
+  ["sfence.vma", "Synchronize page-table updates with address translation on this hart, optionally by virtual address and ASID."],
+  ["hfence.vvma", "Synchronize VS-stage translations for the current VMID."],
+  ["hfence.gvma", "Synchronize guest physical address translations, optionally by VMID."],
+  ["sfence.w.inval", "Order prior stores before subsequent translation invalidations."],
+  ["sfence.inval.ir", "Order prior translation invalidations before subsequent implicit page-table reads."],
+  ["sinval.vma", "Invalidate selected address translations without the full ordering of SFENCE.VMA."],
+  ["hinval.vvma", "Invalidate selected VS-stage translations."],
+  ["hinval.gvma", "Invalidate selected G-stage translations."],
+  ["mnret", "Return from a resumable non-maskable interrupt via mnepc."],
+  ["dret", "Leave Debug Mode and resume execution at dpc."]
+]) for (const name of names.split(" ")) meanings.set(name, description);
+
+for (const op of ["div", "divu", "rem", "remu"]) {
+  meanings.set(op + "w", meanings.get(op) + " Use 32-bit operands and sign-extend the result.");
+}
+for (const name of ["hlv.b", "hlv.bu", "hlv.h", "hlv.hu", "hlv.w", "hlv.wu", "hlv.d", "hlvx.hu", "hlvx.wu"]) {
+  meanings.set(name, "Load from guest virtual memory." + (name.startsWith("hlvx") ? " Check execute permission instead of read permission." : ""));
+}
+for (const width of ["b", "h", "w", "d"]) meanings.set("hsv." + width, "Store to guest virtual memory.");
+for (const name of meanings.keys()) {
+  if (!INSTRUCTION_NAMES.includes(name)) INSTRUCTION_NAMES.push(name);
+}
+
+function registerUses(text) {
+  const ins = parseInstructionLine(text);
+  if (!ins) return [];
+  const op = ins.mnemonic.replace(/^c\./, "");
+  const operands = ins.operands.split(/[<#;]/, 1)[0];
+  const base = text.length - ins.operands.length;
+  const direct = branch.test(ins.mnemonic);
+  const readOnly = (direct && op !== "jal") ||
+    /^(?:s[bhwd](?:sp)?|fs[whdq](?:sp)?|jr|csr[wsc]i?|(?:s|h)(?:fence|inval)\..+|hsv\..+|sspush|sspopchk)$/.test(op);
+  const uses = [];
+  for (const match of operands.matchAll(/\b\w+\b/g)) {
+    const id = registers.get(match[0]);
+    if (id === undefined) continue;
+    if (direct && match.index > operands.lastIndexOf(",")) continue;
+    const first = !operands.slice(0, match.index).trim();
+    const write = first && !readOnly && !(op === "jalr" && !operands.includes(","));
+    const start = base + match.index;
+    if (!write || id !== 0) uses.push({ id, start, end: start + match[0].length, kind: write ? "Write" : "Read" });
+  }
+  return uses;
+}
+
+const navigation = {
+  provideDefinition(document, pos) {
+    return resolve(document, pos, parseDocumentStructure(document))?.location;
+  },
+  provideReferences(document, pos, context, token) {
+    const index = parseDocumentStructure(document);
+    const target = resolve(document, pos, index);
+    if (!target) return [];
+    if (!index.refs) {
+      const refs = new Map();
+      for (let line = 0; line < document.lineCount; line++) {
+        if (token?.isCancellationRequested) return [];
+        for (const ref of references(document.lineAt(line).text, index)) {
+          if (!ref.key) continue;
+          if (!refs.has(ref.key)) refs.set(ref.key, []);
+          refs.get(ref.key).push(new vscode.Location(document.uri, new vscode.Range(line, ref.start, line, ref.end)));
+        }
+      }
+      index.refs = refs;
+    }
+    const result = index.refs.get(target.key) || [];
+    return context.includeDeclaration ? [target.location, ...result] : result;
+  },
+  provideHover(document, pos) {
+    const target = resolve(document, pos, parseDocumentStructure(document));
+    const md = new vscode.MarkdownString();
+    if (target) {
+      if (target.name) md.appendText(target.name + "\n");
+      md.appendText("Address: 0x" + target.key);
+    } else {
+      const ins = parseInstructionLine(document.lineAt(pos.line).text);
+      if (!ins) return;
+      md.appendText("Address: 0x" + ins.address + "\nMachine code: 0x" + ins.machineCode + "\n");
+      md.appendText(ins.mnemonic + ins.operands);
+      const config = vscode.workspace.getConfiguration("riscvDumpAsm", document.uri);
+      if (config.get("hover.showInstructionSemantics", true)) {
+        const op = ins.mnemonic.toLowerCase().replace(/^c\./, "").replace(/\.(?:aqrl|aq|rl)$/, "");
+        const meaning = meanings.get(op);
+        if (meaning) md.appendText("\n\n" + meaning);
+      }
+    }
+    return new vscode.Hover(md);
+  },
+  provideDocumentHighlights(document, pos, token) {
+    const selected = registerUses(document.lineAt(pos.line).text)
+      .find(u => pos.character >= u.start && pos.character < u.end);
+    if (!selected) return;
+    const index = parseDocumentStructure(document);
+    if (!index.uses) {
+      // Keep flat triples instead of allocating VS Code objects for every register.
+      const uses = abi.map(() => []);
+      for (let line = 0; line < document.lineCount; line++) {
+        if (token?.isCancellationRequested) return;
+        for (const use of registerUses(document.lineAt(line).text)) {
+          uses[use.id].push(line, use.start, use.kind === "Write" ? -use.end : use.end);
+        }
+      }
+      index.uses = uses;
+    }
+    const hits = index.uses[selected.id];
+    const items = [];
+    for (let i = 0; i < hits.length; i += 3) {
+      const end = hits[i + 2];
+      const kind = end < 0 ? "Write" : "Read";
+      items.push(new vscode.DocumentHighlight(
+        new vscode.Range(hits[i], hits[i+1], hits[i], Math.abs(end)), vscode.DocumentHighlightKind[kind]));
+    }
+    return items;
+  }
+};
 
 function createFormattingEdits(document, range) {
   const options = getFormatterOptions(document);
@@ -538,7 +700,7 @@ function parseDisassembledLine(line) {
 }
 
 function splitComment(text) {
-  const index = text.indexOf("#");
+  const index = text.search(/[#;]/);
   if (index === -1) {
     return { code: text, comment: "" };
   }

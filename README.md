@@ -25,7 +25,10 @@ It provides syntax highlighting, symbol navigation, outline support, hover infor
 - Syntax highlighting for file headers, sections, labels, addresses, machine code, mnemonics, registers, CSRs, immediates, comments, and `<symbol>` references.
 - Automatic language detection for common RISC-V dump file extensions.
 - Outline view grouped by `Disassembly of section ...` and labels such as `00000000 <_start>:`.
-- Go to Definition and hover support for `<symbol>` references.
+- Go to Definition (F12) on symbols, symbol offsets and direct branch or jump addresses.
+- Find All References (Shift+F12) within the current dump, grouped by exact target address.
+- Hover for common instruction meanings. Select an integer register to highlight explicit reads and writes across the file, including ABI aliases.
+- Indexes are cached per document version. Register access is inferred from operand positions for common instructions. Implicit accesses and extension-specific effects may be omitted. Navigation assumes unique addresses across sections.
 - Basic completions for common RISC-V instructions, registers, and CSRs.
 - Document and selection formatting for objdump instruction lines.
 - Configurable alignment for addresses, machine code, mnemonics, operands, operand fields, and comments.
@@ -52,10 +55,16 @@ npx --yes @vscode/vsce package --no-dependencies
 Install the generated package:
 
 ```powershell
-code --install-extension .\riscv-dump-asm-0.0.6.vsix --force
+code --install-extension .\riscv-dump-asm-0.1.0.vsix --force
 ```
 
 Reload VS Code after installing or updating the extension.
+
+## Instruction Hover
+
+Set `riscvDumpAsm.hover.showInstructionSemantics` to `false` to hide explanations while keeping addresses, machine code, instruction text and symbol information. Enabled by default.
+
+Explanations cover RV32I/RV64I, M, Zicsr, Zicfilp, Zicfiss, memory fences and common privileged instructions.
 
 ## Formatter Settings
 

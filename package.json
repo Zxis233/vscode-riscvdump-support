@@ -2,7 +2,7 @@
   "name": "riscv-dump-asm",
   "displayName": "RISC-V Dump Assembly",
   "description": "Syntax highlighting and navigation support for RISC-V objdump-style disassembly files.",
-  "version": "0.1.0",
+  "version": "0.2.1",
   "publisher": "Esing",
   "repository": {
     "type": "git",
@@ -35,7 +35,7 @@
   ],
   "main": "./src/extension.js",
   "scripts": {
-    "test": "node --check ./src/extension.js && node ./test/formatter.test.js"
+    "test": "node --check ./src/extension.js && node ./test/formatter.test.js && node ./test/navigation.test.js"
   },
   "contributes": {
     "languages": [
@@ -88,6 +88,12 @@
     "configuration": {
       "title": "RISC-V Dump Assembly",
       "properties": {
+        "riscvDumpAsm.hover.showInstructionSemantics": {
+          "type": "boolean",
+          "scope": "resource",
+          "default": true,
+          "description": "Show instruction meanings in hovers. Addresses, machine code and symbols remain visible when disabled."
+        },
         "riscvDumpAsm.format.enabled": {
           "type": "boolean",
           "default": true,

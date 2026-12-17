@@ -79,4 +79,9 @@ assert.strictEqual(
   "   4:   f0010113           addi     sp,sp,-256              #ff00   <_stack_top>"
 );
 
+for (const comment of ["; hello, world # x", "# hello, world ; y"]) {
+  const result = __test.formatText("10: 00000013 addi a0,a0,1 " + comment);
+  assert.ok(result.endsWith(comment));
+  assert.strictEqual(__test.formatText(result), result);
+}
 console.log("formatter tests OK");
